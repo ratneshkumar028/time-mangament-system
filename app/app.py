@@ -6,7 +6,7 @@ app = Flask(__name__)
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -46,12 +46,29 @@ def health():
 def tasks():
     with db() as c:
         if request.method == "POST":
-            j = request.get_json(force=True)
-            title = (j.get("title") or "").strip()
+            j = request.get_json(silent=True)
+            if not isinstance(j, dict):
+                return jsonify(error="JSON object required"), 400
+            raw_title = j.get("title") or ""
+            if not isinstance(raw_title, str):
+                return jsonify(error="title must be text"), 400
+            title = raw_title.strip()
             if not title:
                 return jsonify(error="title required"), 400
+            if len(title) > 200:
+                return jsonify(error="title must be 200 characters or fewer"), 400
+            try:
+                est_minutes = int(j.get("est_minutes", 25))
+            except (TypeError, ValueError):
+                return jsonify(error="est_minutes must be a whole number"), 400
+            if not 1 <= est_minutes <= 10080:
+                return jsonify(error="est_minutes must be between 1 and 10080"), 400
+            category = (j.get("category") or "General")
+            if not isinstance(category, str):
+                return jsonify(error="category must be text"), 400
+            category = category.strip()[:80] or "General"
             c.execute("INSERT INTO tasks (title, category, est_minutes) VALUES (?,?,?)",
-                      (title, j.get("category") or "General", int(j.get("est_minutes") or 25)))
+                      (title, category, est_minutes))
         rows = c.execute("SELECT * FROM tasks ORDER BY done, id DESC").fetchall()
     return jsonify([to_dict(r) for r in rows])
 
@@ -67,14 +84,21 @@ def _stop_running(c, task_id=None):
 @app.route("/api/tasks/<int:tid>/start", methods=["POST"])
 def start(tid):
     with db() as c:
+        task = c.execute("SELECT done FROM tasks WHERE id=?", (tid,)).fetchone()
+        if task is None:
+            return jsonify(error="task not found"), 404
+        if task["done"]:
+            return jsonify(error="completed tasks cannot be started"), 409
         _stop_running(c)  # only one timer at a time
-        c.execute("UPDATE tasks SET started_at=? WHERE id=? AND done=0", (time.time(), tid))
+        c.execute("UPDATE tasks SET started_at=? WHERE id=?", (time.time(), tid))
     return jsonify(ok=True)
 
 
 @app.route("/api/tasks/<int:tid>/stop", methods=["POST"])
 def stop(tid):
     with db() as c:
+        if c.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone() is None:
+            return jsonify(error="task not found"), 404
         _stop_running(c, tid)
     return jsonify(ok=True)
 
@@ -82,6 +106,8 @@ def stop(tid):
 @app.route("/api/tasks/<int:tid>/done", methods=["POST"])
 def done(tid):
     with db() as c:
+        if c.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone() is None:
+            return jsonify(error="task not found"), 404
         _stop_running(c, tid)
         c.execute("UPDATE tasks SET done=1 WHERE id=?", (tid,))
     return jsonify(ok=True)
@@ -90,7 +116,9 @@ def done(tid):
 @app.route("/api/tasks/<int:tid>", methods=["DELETE"])
 def delete(tid):
     with db() as c:
-        c.execute("DELETE FROM tasks WHERE id=?", (tid,))
+        result = c.execute("DELETE FROM tasks WHERE id=?", (tid,))
+        if result.rowcount == 0:
+            return jsonify(error="task not found"), 404
     return jsonify(ok=True)
 
 
